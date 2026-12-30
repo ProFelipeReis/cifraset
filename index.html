@@ -5765,7 +5765,7 @@
     <!-- URL TAB (Cifra Club) -->
     <div id="importPanelUrl">
       <input type="text" class="full" id="importUrl"
-        placeholder="https://www.cifraclub.com.br/artista/musica/"
+        placeholder="Cole o link da cifra (Cifra Club, Músicas para Missa…)"
         onkeydown="if(event.key==='Enter') doImportUrl()">
 
       <!-- Opções de importação -->
@@ -7903,40 +7903,57 @@ function setUrlStatus(type, msg) {
   }
 }
 
+// Texto da página preservando quebras de linha e espaços
+function textoDe(el) {
+  const c = el.cloneNode(true);
+  c.querySelectorAll('script,style,nav,header,footer,form,button').forEach(x => x.remove());
+  c.querySelectorAll('br').forEach(x => x.replaceWith('\n'));
+  c.querySelectorAll('p,div,li,h1,h2,h3,h4').forEach(x => x.append('\n'));
+  return c.textContent.replace(/\r/g, '').replace(/\u00a0/g, ' ').replace(/\t/g, '    ');
+}
+
+// Entre os blocos candidatos, fica o que tem mais linhas de acordes
+function acharCifra(doc) {
+  const nota = t => t.split('\n').filter(isChordLine).length;
+  for (const sel of ['pre', '.cifra, .cifra_cnt, [class*="cifra"], [id*="cifra"]', '.entry-content, article, main, body']) {
+    let melhor = '', max = 1;
+    doc.querySelectorAll(sel).forEach(el => {
+      const t = textoDe(el), n = nota(t);
+      if (n > max) { max = n; melhor = t; }
+    });
+    if (melhor) return melhor;
+  }
+  return '';
+}
+
 async function doImportUrl() {
   const url = document.getElementById('importUrl').value.trim();
   if (!url || !url.startsWith('http')) { showToast('Cole uma URL válida!'); return; }
-  if (!url.includes('cifraclub.com')) { showToast('Cole uma URL do Cifra Club!'); return; }
 
   const btn = document.getElementById('btnImportUrl');
   btn.disabled = true;
   setUrlStatus('loading', 'Buscando cifra…');
 
-  // Tenta múltiplos proxies CORS em sequência
-  const proxies = [
-    u => `https://corsproxy.io/?${encodeURIComponent(u)}`,
-    u => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}`,
-    u => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+  // Tenta um serviço por vez, até um deles devolver uma página com acordes
+  const fontes = [
+    ['https://r.jina.ai/' + url, { 'X-Return-Format': 'html' }],
+    ['https://api.allorigins.win/get?url=' + encodeURIComponent(url)],
+    ['https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url)],
   ];
 
   let rawHtml = '';
-  for (const makeUrl of proxies) {
+  for (const [endereco, headers] of fontes) {
     try {
-      const res = await fetch(makeUrl(url), { signal: AbortSignal.timeout(8000) });
+      const res = await fetch(endereco, { headers, signal: AbortSignal.timeout(25000) });
       if (!res.ok) continue;
       const ct = res.headers.get('content-type') || '';
-      if (ct.includes('json')) {
-        const j = await res.json();
-        rawHtml = j.contents || j.data || '';
-      } else {
-        rawHtml = await res.text();
-      }
-      if (rawHtml.length > 500) break;
-    } catch { continue; }
+      const html = ct.includes('json') ? (await res.json()).contents || '' : await res.text();
+      if (acharCifra(new DOMParser().parseFromString(html, 'text/html'))) { rawHtml = html; break; }
+    } catch (e) { console.warn('Falha em', endereco, e); }
   }
 
   if (!rawHtml) {
-    setUrlStatus('error', '✗ Não foi possível acessar o Cifra Club. Tente copiar e colar a cifra manualmente.');
+    setUrlStatus('error', '✗ Não consegui ler a cifra desse link. Tente copiar e colar a cifra manualmente.');
     btn.disabled = false;
     return;
   }
@@ -7971,33 +7988,7 @@ async function doImportUrl() {
       if (m) capo = m[0];
     }
 
-    // Conteúdo da cifra — o Cifra Club usa <pre> com spans para acordes
-    const preEl = doc.querySelector('pre.cifra, .cifra_cnt pre, #cifra_cnt pre, pre');
-    let cifraText = '';
-    if (preEl) {
-      // Preservar quebras de linha e extrair texto com acordes nos spans
-      cifraText = preEl.innerHTML
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<a[^>]*>([^<]+)<\/a>/gi, '$1')  // acordes dentro de <a>
-        .replace(/<b[^>]*>([^<]+)<\/b>/gi, '$1')
-        .replace(/<[^>]+>/g, '')
-        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ');
-    }
-
-    // Tenta pegar seções pelo HTML estruturado do Cifra Club
-    const secEls = doc.querySelectorAll('.cifra_cnt .headline, [class*="headline"], h3');
-    const hasSections = secEls.length > 0;
-
-    let importText = cifraText || '';
-
-    // Se não achou <pre>, tentar pegar texto corrido de containers conhecidos
-    if (!importText) {
-      const containers = ['.cifra_cnt', '#cifra_cnt', 'article', 'main'];
-      for (const sel of containers) {
-        const el = doc.querySelector(sel);
-        if (el) { importText = el.innerText || el.textContent || ''; break; }
-      }
-    }
+    const importText = acharCifra(doc);
 
     if (!importText || importText.trim().length < 20) {
       setUrlStatus('error', '✗ Não encontrei a cifra nessa página. Tente copiar e colar manualmente.');
@@ -8009,7 +8000,7 @@ async function doImportUrl() {
     const wantTab     = document.getElementById('optTab').checked;
     const wantDiagram = document.getElementById('optDiagram').checked;
 
-    let lines = importText.trim().split('\n');
+    let lines = importText.replace(/^(\s*\n)+|\s+$/g, '').split('\n');
 
     if (!wantTab) {
       const isTabLine = l => {
@@ -8037,7 +8028,7 @@ async function doImportUrl() {
           if (i > 0 && !isTabBlock.has(i - 1)) {
             const prev = lines[i - 1].trim();
             // É uma linha de acorde pura (só acordes, sem letra)
-            if (prev && prev.split(/\s+/).every(tok => /^[A-G][b#]?/.test(tok))) {
+            if (isChordLine(prev)) {
               // Verificar se a linha ANTES dela também é tab (então já está marcada)
               isTabBlock.add(i - 1);
             }
@@ -8057,7 +8048,7 @@ async function doImportUrl() {
     }
 
     // Colapsar mais de 2 linhas em branco seguidas
-    let filtered = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    let filtered = lines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\s+$/g, '');
 
     // Preencher aba de texto
     document.getElementById('importTitle').value = title;
@@ -8135,7 +8126,11 @@ function doImport() {
   const song = newSong(title);
   song.sections = [];
 
-  const rawLines = trimmedText.split('\n');
+  // "[Intro] D A" ou "Intro: D A" viram cabeçalho + linha de acordes
+  const rawLines = trimmedText.replace(/\r/g, '').split('\n').flatMap(l => {
+    const m = l.match(/^\s*(?:\[([^\]]+)\]|((?:Intro(?:dução)?|Refrão|Solo|Ponte|Final|Estrofe|Verso|Coro)(?: *\d+)?) *:)[ \t]*(\S.*)$/i);
+    return m && isChordLine(m[3]) ? [`[${m[1] || m[2]}]`, m[3]] : [l];
+  });
   let currentSec = null;
   let i = 0;
 
@@ -8148,7 +8143,7 @@ function doImport() {
 
     // Cabeçalho de seção: [Verso 1], [Refrão], ou palavras-chave sozinhas
     const secMatch = trimmed.match(/^\[(.+)\]$/) ||
-      trimmed.match(/^(Verso|Refrão|Refrao|Ponte|Coro|Intro|Bridge|Chorus|Verse|Pre-?Chorus|Outro|Final|Strophe)[\s\d]*:?$/i);
+      trimmed.match(/^(Introdução|Estrofe|Solo|Verso|Refrão|Refrao|Ponte|Coro|Intro|Bridge|Chorus|Verse|Pre-?Chorus|Outro|Final|Strophe)[\s\d]*:?$/i);
     if (secMatch) {
       currentSec = { id: uid(), label: secMatch[1] || trimmed, lines: [] };
       song.sections.push(currentSec);
@@ -8166,7 +8161,7 @@ function doImport() {
       const nextTrimmed = nextRaw.trim();
       const nextIsChord = isChordLine(nextRaw);
       const nextIsSec = !!nextTrimmed.match(/^\[(.+)\]$/) ||
-        !!nextTrimmed.match(/^(Verso|Refrão|Refrao|Ponte|Coro|Intro|Bridge|Chorus|Verse|Pre-?Chorus|Outro|Final)[\s\d]*:?$/i);
+        !!nextTrimmed.match(/^(Introdução|Estrofe|Solo|Verso|Refrão|Refrao|Ponte|Coro|Intro|Bridge|Chorus|Verse|Pre-?Chorus|Outro|Final)[\s\d]*:?$/i);
 
       if (nextIsChord) {
         // Two chord lines in a row — first chord gets no lyric,
@@ -8175,7 +8170,7 @@ function doImport() {
         i++;
       } else if (!nextIsSec && nextTrimmed) {
         // Chord + lyric pair
-        currentSec.lines.push({ id: uid(), chords: rawLine, lyrics: nextTrimmed });
+        currentSec.lines.push({ id: uid(), chords: rawLine, lyrics: nextRaw.trimEnd() });
         i += 2;
       } else {
         // Chord alone (blank line or section header follows)
