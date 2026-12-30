@@ -7912,18 +7912,42 @@ function textoDe(el) {
   return c.textContent.replace(/\r/g, '').replace(/\u00a0/g, ' ').replace(/\t/g, '    ');
 }
 
-// Entre os blocos candidatos, fica o que tem mais linhas de acordes
-function acharCifra(doc) {
-  const nota = t => t.split('\n').filter(isChordLine).length;
-  for (const sel of ['pre', '.cifra, .cifra_cnt, [class*="cifra"], [id*="cifra"]', '.entry-content, article, main, body']) {
-    let melhor = '', max = 1;
-    doc.querySelectorAll(sel).forEach(el => {
-      const t = textoDe(el), n = nota(t);
-      if (n > max) { max = n; melhor = t; }
-    });
-    if (melhor) return melhor;
+// Acha no texto da página o maior trecho com acordes (a música) e o tom
+function blocoDeCifra(texto) {
+  let linhas = texto.replace(/\r/g, '').replace(/\u00a0/g, ' ').replace(/\t/g, '    ').split('\n');
+  let tom = '';
+  const t = linhas.findIndex(l => /^\s*(tom|tono)\s*:/i.test(l));
+  if (t >= 0) {
+    tom = linhas[t].match(/:\s*([A-G][#b]?m?)/)?.[1] || '';
+    let pular = t + 1;
+    if (!tom && /^\s*[A-G][#b]?m?\s*$/.test(linhas[pular] || '')) tom = linhas[pular++].trim();
+    linhas = linhas.slice(pular);
   }
-  return '';
+  const grupos = [];
+  linhas.forEach((l, i) => {
+    if (!isChordLine(l)) return;
+    const g = grupos[grupos.length - 1];
+    if (g && linhas.slice(g[g.length - 1] + 1, i).filter(x => x.trim()).length <= 8) g.push(i);
+    else grupos.push([i]);
+  });
+  const g = grupos.sort((a, b) => b.length - a.length)[0];
+  if (!g || g.length < 3) return { cifra: '', tom };
+  let ini = g[0], fim = g[g.length - 1];
+  for (let k = ini - 1; k >= 0 && k >= g[0] - 3; k--) if (/^\s*\[.+\]/.test(linhas[k])) ini = k;
+  const limite = fim + 4;
+  while (fim < limite && linhas[fim + 1]?.trim() && !/composi|coment/i.test(linhas[fim + 1])) fim++;
+  return { cifra: linhas.slice(ini, fim + 1).join('\n'), tom };
+}
+
+// Título (e artista, no Cifra Club) a partir do link e do texto
+function tituloDaPagina(url, texto) {
+  const slug = v => v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const nome = slug(new URL(url).pathname.split('/').filter(Boolean).pop()?.replace(/\.\w+$/, '') || 'musica');
+  const linhas = texto.split('\n').map(l => l.trim()).filter(Boolean);
+  const i = linhas.findIndex(l => slug(l) === nome);
+  if (i < 0) return nome.replace(/-/g, ' ').replace(/(^| )\w/g, c => c.toUpperCase());
+  const artista = url.includes('cifraclub') ? linhas[i + 1] : '';
+  return artista && artista.length < 60 && !isChordLine(artista) ? `${linhas[i]} - ${artista}` : linhas[i];
 }
 
 async function doImportUrl() {
@@ -7936,65 +7960,36 @@ async function doImportUrl() {
 
   // Tenta um serviço por vez, até um deles devolver uma página com acordes
   const fontes = [
+    ['https://r.jina.ai/' + url, { 'X-Return-Format': 'text' }],
     ['https://r.jina.ai/' + url, { 'X-Return-Format': 'html' }],
     ['https://api.allorigins.win/get?url=' + encodeURIComponent(url)],
     ['https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url)],
   ];
 
-  let rawHtml = '';
+  let texto = '', achado = null;
   for (const [endereco, headers] of fontes) {
     try {
       const res = await fetch(endereco, { headers, signal: AbortSignal.timeout(25000) });
       if (!res.ok) continue;
       const ct = res.headers.get('content-type') || '';
-      const html = ct.includes('json') ? (await res.json()).contents || '' : await res.text();
-      if (acharCifra(new DOMParser().parseFromString(html, 'text/html'))) { rawHtml = html; break; }
+      let corpo = ct.includes('json') ? (await res.json()).contents || '' : await res.text();
+      if (/<(!doctype|html|body)/i.test(corpo)) corpo = textoDe(new DOMParser().parseFromString(corpo, 'text/html').body);
+      const r = blocoDeCifra(corpo);
+      if (r.cifra) { texto = corpo; achado = r; break; }
     } catch (e) { console.warn('Falha em', endereco, e); }
   }
 
-  if (!rawHtml) {
-    setUrlStatus('error', '✗ Não consegui ler a cifra desse link. Tente copiar e colar a cifra manualmente.');
+  if (!achado) {
+    setUrlStatus('error', '✗ Não consegui ler a cifra desse link. Copie a cifra e use a opção de colar o texto.');
     btn.disabled = false;
     return;
   }
 
-  setUrlStatus('loading', 'Extraindo cifra…');
-
   try {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(rawHtml, 'text/html');
-
-    // Título
-    let title = doc.querySelector('h1.t1')?.textContent?.trim()
-      || doc.querySelector('h1')?.textContent?.trim()
-      || doc.querySelector('title')?.textContent?.replace(/\s*[|\-–].*$/, '').trim()
-      || 'Música Importada';
-
-    // Artista
-    const artist = doc.querySelector('h2.t3 a, .artist a, h2 a')?.textContent?.trim() || '';
-    if (artist) title = `${title} - ${artist}`;
-
-    // Tom e capo — o Cifra Club exibe o tom já "soante" (considerando o capotraste),
-    // então usar esse valor é mais confiável que tentar adivinhar pelos acordes.
-    // Seletores restritos (evita casar classes tipo "bottom"/"custom" que também
-    // contêm a substring "tom" e faziam o app pegar texto errado como tom).
-    let scrapedKey = '';
-    const tomEl = doc.querySelector('.cifra_tom a, #cifra_tom a, .js-tone, .js-cifra-key, [class="tom"] a');
-    if (tomEl) scrapedKey = normalizeKeyText(tomEl.textContent.trim()) || '';
-    let capo = '0';
-    const capoEl = doc.querySelector('.cifra_capo, #cifra_capo, .js-cifra-capo, [class="capo"]');
-    if (capoEl) {
-      const m = capoEl.textContent.match(/\d+/);
-      if (m) capo = m[0];
-    }
-
-    const importText = acharCifra(doc);
-
-    if (!importText || importText.trim().length < 20) {
-      setUrlStatus('error', '✗ Não encontrei a cifra nessa página. Tente copiar e colar manualmente.');
-      btn.disabled = false;
-      return;
-    }
+    const title = tituloDaPagina(url, texto);
+    const scrapedKey = normalizeKeyText(achado.tom) || '';
+    const capo = texto.match(/capotraste na\s*(\d+)/i)?.[1] || '0';
+    const importText = achado.cifra;
 
     // Filtrar tabulatura e diagramas conforme checkboxes
     const wantTab     = document.getElementById('optTab').checked;
@@ -8095,6 +8090,7 @@ function isChordLine(line) {
   for (const token of tokens) {
     // Ignorar pontuação isolada
     if (CHORD_LINE_PUNCTUATION.test(token)) continue;
+    if (/^\(?(\d+x|x\d+)\)?$/i.test(token)) continue;
     if (isChord(token)) {
       chordCount++;
     } else {
@@ -8103,7 +8099,7 @@ function isChordLine(line) {
         wordCount++;
       } else {
         // Pode ser algo como "C9", "D/F#" que o regex não pegou — tentar variante mais ampla
-        if (/^[A-G][b#]?[\w#+°ø\/]*$/.test(token)) {
+        if (/^[A-G][b#]?(?:maj|min|dim|aug|sus|add|[mM0-9()+\-#°ø\/,]|b(?=\d)|[A-G][b#]?)*$/.test(token)) {
           chordCount++;
         } else {
           wordCount++;
