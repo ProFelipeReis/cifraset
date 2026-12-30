@@ -7931,7 +7931,7 @@ function blocoDeCifra(texto) {
     else grupos.push([i]);
   });
   const g = grupos.sort((a, b) => b.length - a.length)[0];
-  if (!g || g.length < 3) return { cifra: '', tom };
+  if (!g || g.length < 3 || g.filter(i => linhas[i].trim().split(/\s+/).length > 1).length < 2) return { cifra: '', tom };
   let ini = g[0], fim = g[g.length - 1];
   for (let k = ini - 1; k >= 0 && k >= g[0] - 3; k--) if (/^\s*\[.+\]/.test(linhas[k])) ini = k;
   const limite = fim + 4;
@@ -7950,6 +7950,23 @@ function tituloDaPagina(url, texto) {
   return artista && artista.length < 60 && !isChordLine(artista) ? `${linhas[i]} - ${artista}` : linhas[i];
 }
 
+// Lê o código-fonte de uma página de cifra: bloco <pre>, título, tom e capo.
+// Usa textContent porque o Cifra Club não desenha os trechos fora da tela.
+function cifraDoHtml(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('pre br').forEach(b => b.replaceWith('\n'));
+  const nota = el => el.textContent.split('\n').filter(isChordLine).length;
+  const pre = doc.querySelector('pre[data-chord-content]')
+    || [...doc.querySelectorAll('pre')].sort((a, b) => nota(b) - nota(a))[0];
+  if (!pre || !nota(pre)) return null;
+  return {
+    cifra: pre.textContent.replace(/\r/g, '').replace(/\u00a0/g, ' ').replace(/^\n+|\s+$/g, ''),
+    titulo: doc.title.replace(/\s*[-|–]\s*(Cifra Club|M[úu]sicas? (para|de) Missa).*$/i, '').trim(),
+    tom: doc.querySelector('[data-anchor="--chord-tone"], #cifra_tom a')?.textContent.trim() || '',
+    capo: html.match(/config\\?":\{\\?"capo\\?":(\d+)/)?.[1] || '0'
+  };
+}
+
 async function doImportUrl() {
   const url = document.getElementById('importUrl').value.trim();
   if (!url || !url.startsWith('http')) { showToast('Cole uma URL válida!'); return; }
@@ -7959,23 +7976,29 @@ async function doImportUrl() {
   setUrlStatus('loading', 'Buscando cifra…');
 
   // Tenta um serviço por vez, até um deles devolver uma página com acordes
+  // 'direct' pede o HTML como o servidor envia, sem passar por um navegador
   const fontes = [
-    ['https://r.jina.ai/' + url, { 'X-Return-Format': 'text' }],
+    ['https://r.jina.ai/' + url, { 'X-Return-Format': 'html', 'X-Engine': 'direct' }],
     ['https://r.jina.ai/' + url, { 'X-Return-Format': 'html' }],
     ['https://api.allorigins.win/get?url=' + encodeURIComponent(url)],
     ['https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url)],
   ];
 
-  let texto = '', achado = null;
+  let achado = null;
   for (const [endereco, headers] of fontes) {
     try {
       const res = await fetch(endereco, { headers, signal: AbortSignal.timeout(25000) });
       if (!res.ok) continue;
       const ct = res.headers.get('content-type') || '';
-      let corpo = ct.includes('json') ? (await res.json()).contents || '' : await res.text();
-      if (/<(!doctype|html|body)/i.test(corpo)) corpo = textoDe(new DOMParser().parseFromString(corpo, 'text/html').body);
-      const r = blocoDeCifra(corpo);
-      if (r.cifra) { texto = corpo; achado = r; break; }
+      const corpo = ct.includes('json') ? (await res.json()).contents || '' : await res.text();
+      achado = cifraDoHtml(corpo);
+      // Outros sites podem não usar <pre>; no Cifra Club isso só traria menus
+      if (!achado && !/cifraclub\./.test(url)) {
+        const texto = textoDe(new DOMParser().parseFromString(corpo, 'text/html').body);
+        const r = blocoDeCifra(texto);
+        if (r.cifra) achado = { ...r, titulo: tituloDaPagina(url, texto), capo: '0' };
+      }
+      if (achado) break;
     } catch (e) { console.warn('Falha em', endereco, e); }
   }
 
@@ -7986,9 +8009,9 @@ async function doImportUrl() {
   }
 
   try {
-    const title = tituloDaPagina(url, texto);
+    const title = achado.titulo || 'Música Importada';
     const scrapedKey = normalizeKeyText(achado.tom) || '';
-    const capo = texto.match(/capotraste na\s*(\d+)/i)?.[1] || '0';
+    const capo = achado.capo;
     const importText = achado.cifra;
 
     // Filtrar tabulatura e diagramas conforme checkboxes
@@ -8113,7 +8136,15 @@ function isChordLine(line) {
 }
 
 function doImport() {
-  const text = document.getElementById('importText').value;
+  let text = document.getElementById('importText').value;
+  const fonte = /<pre[\s>]/i.test(text) ? cifraDoHtml(text) : null;
+  if (fonte) {
+    text = fonte.cifra;
+    const campo = document.getElementById('importTitle');
+    campo.value = campo.value.trim() || fonte.titulo;
+    _pendingCifraKey = normalizeKeyText(fonte.tom) || '';
+    _pendingCifraCapo = fonte.capo;
+  }
   // Não fazer trim() geral — preservar espaços internos
   const trimmedText = text.replace(/^\n+|\n+$/g, '');
   const title = document.getElementById('importTitle').value.trim() || 'Música Importada';
